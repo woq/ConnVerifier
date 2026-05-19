@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"io"
 	"log"
 	"net"
+	"os"
+	"os/signal"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -15,7 +19,7 @@ type RateLimiter struct {
 	tokens chan struct{}
 }
 
-func newRateLimiter(rate int) *RateLimiter {
+func newRateLimiter(ctx context.Context, rate int) *RateLimiter {
 	if rate <= 0 {
 		return nil
 	}
@@ -28,7 +32,12 @@ func newRateLimiter(rate int) *RateLimiter {
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		for range ticker.C {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 			select {
 			case rl.tokens <- struct{}{}:
 			default:
@@ -39,11 +48,16 @@ func newRateLimiter(rate int) *RateLimiter {
 	return rl
 }
 
-func (rl *RateLimiter) Wait() {
+func (rl *RateLimiter) Wait(ctx context.Context) bool {
 	if rl == nil {
-		return
+		return true
 	}
-	<-rl.tokens
+	select {
+	case <-ctx.Done():
+		return false
+	case <-rl.tokens:
+		return true
+	}
 }
 
 type Slot struct {
@@ -74,6 +88,9 @@ type Stats struct {
 }
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	addr := flag.String("addr", "127.0.0.1:9000", "server address")
 	clients := flag.Int("clients", 1000, "target number of concurrent connections")
 	startRate := flag.Int("start-rate", 100, "max new connections started per second")
@@ -88,7 +105,7 @@ func main() {
 		address:           *addr,
 		targetConnections: *clients,
 		startRate:         *startRate,
-		dialLimiter:       newRateLimiter(*startRate),
+		dialLimiter:       newRateLimiter(ctx, *startRate),
 		heartbeat:         *heartbeat,
 		dialTimeout:       *dialTimeout,
 		ioTimeout:         *ioTimeout,
@@ -107,7 +124,7 @@ func main() {
 		cfg.targetConnections, cfg.heartbeat, cfg.address)
 
 	stats := &Stats{}
-	go reportStats(cfg, stats)
+	go reportStats(ctx, cfg, stats)
 
 	if cfg.targetConnections <= 0 {
 		log.Printf("target connections must be positive")
@@ -124,36 +141,54 @@ func main() {
 		readySlots <- &Slot{id: i + 1, backoff: initialBackoff}
 	}
 
-	go connectionManager(cfg, stats, readySlots)
+	go connectionManager(ctx, cfg, stats, readySlots)
 
-	select {}
+	<-ctx.Done()
+	log.Printf("shutting down...")
+	time.Sleep(5 * time.Second)
 }
 
-func connectionManager(cfg Config, stats *Stats, readySlots chan *Slot) {
-	for slot := range readySlots {
-		if cfg.dialLimiter != nil {
-			cfg.dialLimiter.Wait()
+func connectionManager(ctx context.Context, cfg Config, stats *Stats, readySlots chan *Slot) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case slot := <-readySlots:
+			if slot == nil {
+				continue
+			}
+			if cfg.dialLimiter != nil && !cfg.dialLimiter.Wait(ctx) {
+				return
+			}
+			go runSlot(ctx, slot, cfg, stats, readySlots)
 		}
-		go runSlot(slot, cfg, stats, readySlots)
 	}
 }
 
-func runSlot(slot *Slot, cfg Config, stats *Stats, readySlots chan *Slot) {
+func runSlot(ctx context.Context, slot *Slot, cfg Config, stats *Stats, readySlots chan *Slot) {
+	if ctx.Err() != nil {
+		return
+	}
+
 	ping := []byte(pingPayload)
 	response := make([]byte, len(ping))
 
 	conn, err := dialWithStats(cfg, stats)
 	if err != nil {
 		slot.backoff = increaseBackoff(slot.backoff, cfg.maxBackoff)
-		scheduleSlot(slot, slot.backoff, readySlots)
+		scheduleSlot(ctx, slot, slot.backoff, readySlots)
 		return
 	}
 
 	atomic.AddInt64(&stats.activeConnections, 1)
 	start := time.Now()
-	err = maintain(conn, cfg, ping, response, stats)
+	err = maintain(ctx, conn, cfg, ping, response, stats)
 	atomic.AddInt64(&stats.activeConnections, -1)
 	conn.Close()
+
+	if ctx.Err() != nil {
+		return
+	}
 
 	atomic.AddUint64(&stats.dropouts, 1)
 	atomic.AddUint64(&stats.reconnects, 1)
@@ -165,18 +200,33 @@ func runSlot(slot *Slot, cfg Config, stats *Stats, readySlots chan *Slot) {
 		slot.backoff = increaseBackoff(slot.backoff, cfg.maxBackoff)
 	}
 
-	scheduleSlot(slot, slot.backoff, readySlots)
+	scheduleSlot(ctx, slot, slot.backoff, readySlots)
 }
 
-func scheduleSlot(slot *Slot, delay time.Duration, readySlots chan *Slot) {
+func scheduleSlot(ctx context.Context, slot *Slot, delay time.Duration, readySlots chan *Slot) {
+	if ctx.Err() != nil {
+		return
+	}
+
 	if delay <= 0 {
-		readySlots <- slot
+		select {
+		case readySlots <- slot:
+		case <-ctx.Done():
+		}
 		return
 	}
 
 	go func() {
-		time.Sleep(delay)
-		readySlots <- slot
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return
+		}
+
+		select {
+		case readySlots <- slot:
+		case <-ctx.Done():
+		}
 	}()
 }
 
@@ -190,7 +240,7 @@ func dialWithStats(cfg Config, stats *Stats) (net.Conn, error) {
 	return conn, nil
 }
 
-func maintain(conn net.Conn, cfg Config, ping, response []byte, stats *Stats) error {
+func maintain(ctx context.Context, conn net.Conn, cfg Config, ping, response []byte, stats *Stats) error {
 	ticker := time.NewTicker(cfg.heartbeat)
 	defer ticker.Stop()
 
@@ -198,12 +248,16 @@ func maintain(conn net.Conn, cfg Config, ping, response []byte, stats *Stats) er
 		return err
 	}
 
-	for range ticker.C {
-		if err := sendHeartbeat(conn, cfg, ping, response, stats); err != nil {
-			return err
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if err := sendHeartbeat(conn, cfg, ping, response, stats); err != nil {
+				return err
+			}
 		}
 	}
-	return nil
 }
 
 func sendHeartbeat(conn net.Conn, cfg Config, ping, response []byte, stats *Stats) error {
@@ -239,20 +293,25 @@ func increaseBackoff(current, maximum time.Duration) time.Duration {
 	return current
 }
 
-func reportStats(cfg Config, stats *Stats) {
+func reportStats(ctx context.Context, cfg Config, stats *Stats) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		log.Printf("stats target=%d active=%d connected=%d drops=%d heartbeats=%d ack=%d dials=%d reconnects=%d",
-			cfg.targetConnections,
-			atomic.LoadInt64(&stats.activeConnections),
-			atomic.LoadUint64(&stats.connections),
-			atomic.LoadUint64(&stats.dropouts),
-			atomic.LoadUint64(&stats.heartbeatsSent),
-			atomic.LoadUint64(&stats.heartbeatsAck),
-			atomic.LoadUint64(&stats.dialErrors),
-			atomic.LoadUint64(&stats.reconnects),
-		)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			log.Printf("stats target=%d active=%d connected=%d drops=%d heartbeats=%d ack=%d dials=%d reconnects=%d",
+				cfg.targetConnections,
+				atomic.LoadInt64(&stats.activeConnections),
+				atomic.LoadUint64(&stats.connections),
+				atomic.LoadUint64(&stats.dropouts),
+				atomic.LoadUint64(&stats.heartbeatsSent),
+				atomic.LoadUint64(&stats.heartbeatsAck),
+				atomic.LoadUint64(&stats.dialErrors),
+				atomic.LoadUint64(&stats.reconnects),
+			)
+		}
 	}
 }
