@@ -7,14 +7,18 @@
 ## 构建命令
 
 ```bash
-go build server.go
-go build client.go
+go build -o server server.go
+go build -o client client.go
+make build
+make release
 ```
+
+`make release` 产出 linux/amd64、linux/arm64、windows/amd64 三个 tar.gz。推送 `v*` tag 会触发 `.github/workflows/release.yml`。
 
 ## 架构
 
-- `server.go`：回声服务，用于接收连接并回写数据。
-- `client.go`：并发连接器，使用 token bucket 限流、slot 重连、指数退避和 atomic 统计。
+- `server.go`：回声服务。默认不打印每条连接日志。支持 `-tcp-keepalive` 与 `-verbose`。
+- `client.go`：并发连接器。令牌桶限速（启动即满，高速率按 10ms 批量补充）、slot 复用 `time.Timer` 重连、指数退避加抖动、应用层 `PING` 必须原样回声，并设置 TCP keepalive。退出时等待在途 slot。
 
 ## 注意事项
 

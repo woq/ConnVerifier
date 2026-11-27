@@ -1,6 +1,8 @@
 # Go binaries
 /server
 /client
+/bin/
+/dist/
 *.exe
 *.exe~
 *.test
